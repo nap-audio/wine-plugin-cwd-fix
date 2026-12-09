@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake wineserver for testing tests/real-wine.sh: -w and -k succeed at once.
+exit 0

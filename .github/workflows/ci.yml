@@ -1,0 +1,81 @@
+# CI for nap-audio/wine-plugin-cwd-fix (REPO_SLUG; see the REPO_SLUG file).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck (required)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          make lint
+
+  test:
+    # Clean containers of each distribution, run as a normal user.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["archlinux:latest", "fedora:latest", "ubuntu:24.04", "debian:stable"]
+    container: ${{ matrix.image }}
+    steps:
+      # Git must exist before actions/checkout, or checkout falls back to a
+      # tarball without .git and the README smoke test cannot clone it.
+      - name: install git and archive tools before checkout
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates tar gzip >/dev/null
+          elif command -v dnf >/dev/null; then
+            dnf install -y -q git-core tar gzip >/dev/null
+          elif command -v pacman >/dev/null; then
+            pacman -Syu --noconfirm --needed git tar gzip >/dev/null
+          else
+            echo "unknown image"; exit 1
+          fi
+          git --version
+      - uses: actions/checkout@v4
+      - name: assert a real git checkout
+        run: |
+          test -d .git
+          git config --global --add safe.directory "$PWD"
+          git rev-parse --is-inside-work-tree
+          git log -1 --oneline
+      - name: deps
+        run: sh tests/ci-deps.sh
+      - name: lint (required), tests and README quickstart as a normal user
+        run: |
+          useradd -m tester
+          cp -a . /home/tester/repo
+          chown -R tester /home/tester/repo
+          su tester -c "cd /home/tester/repo && test -d .git && WINE_CWD_FIX_TEST_STRICT=1 make lint test smoke"
+
+  real-wine:
+    # Real Wine, x86_64: cmd.exe must report C:\ with the wrapper and not
+    # without it. This checks the mechanism, not yabridge or a plugin.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install wine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends wine64 wine
+          wine --version
+      - name: real Wine check (Wine required)
+        run: REQUIRE_WINE=1 WINE_CWD_FIX_LOG_DIR="$RUNNER_TEMP/wine-logs" make real-wine
+      - name: keep Wine logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-logs
+          path: ${{ runner.temp }}/wine-logs
+          if-no-files-found: warn

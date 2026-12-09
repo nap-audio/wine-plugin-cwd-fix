@@ -1,0 +1,21 @@
+#!/bin/sh
+# Fake Wine for testing tests/real-wine.sh itself (not the fix): wineboot
+# writes a log line and exits FAKE_BOOT_EXIT; `cmd /c cd` prints C:\ when
+# started in a drive_c folder, else an unmapped \\?\unix path, then exits
+# FAKE_CMD_EXIT.
+case ${1:-} in
+    --version) echo "wine-fake" ;;
+    wineboot)
+        echo "fake wineboot: ${FAKE_BOOT_MSG:-booted}" >&2
+        mkdir -p "$WINEPREFIX/drive_c" "$WINEPREFIX/dosdevices"
+        exit "${FAKE_BOOT_EXIT:-0}" ;;
+    cmd)
+        d=$(pwd -P)
+        case $d in
+            */drive_c) printf 'C:\\\r\n' ;;
+            *) printf '\\\\?\\unix%s\r\n' "$d" ;;
+        esac
+        echo "fake cmd: ${FAKE_CMD_MSG:-done}" >&2
+        exit "${FAKE_CMD_EXIT:-0}" ;;
+esac
+exit 0

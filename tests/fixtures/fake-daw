@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fake DAW for tests: does what yabridge does when a DAW loads a Windows
+# plugin, i.e. starts the plugin host via "${WINELOADER:-wine}" from some
+# unrelated folder (FAKE_DAW_CWD, default /), then exits with FAKE_DAW_EXIT.
+printf 'fake-daw WINELOADER=%s\n' "${WINELOADER:-}"
+printf 'fake-daw args=%s\n' "$*"
+cd "${FAKE_DAW_CWD:-/}" || exit 99
+"${WINELOADER:-wine}" yabridge-host.exe "plugin with spaces.vst3"
+printf 'fake-daw host-exit=%s\n' "$?"
+exit "${FAKE_DAW_EXIT:-0}"

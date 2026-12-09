@@ -1,0 +1,116 @@
+#!/bin/sh
+# wine-cwd-fix loader: runs in place of `wine` when yabridge starts it via WINELOADER.
+#
+# Why: some Windows plugins ask Wine for the current directory, get a path
+# with no drive letter (\\?\unix\...) because the DAW started the plugin host
+# from a Linux folder Wine cannot map to a drive, and then recurse until the
+# stack overflows. Changing into the prefix's drive_c first gives them a normal
+# C:\ path. Everything else is passed through unchanged.
+#
+# Settings (environment beats config file beats default):
+#   WINE_CWD_FIX_WINE  real wine to run      (config key: wine; default: wine on PATH)
+#   WINE_CWD_FIX_DIR   folder to change into (config key: dir;  default: drive_c)
+#                      relative paths are relative to the Wine prefix.
+#   WINE_CWD_FIX_QUIET=1 hides the one-line notes on stderr.
+# Config file: ${XDG_CONFIG_HOME:-~/.config}/wine-cwd-fix/config (key=value lines).
+set -eu
+
+me="wine-cwd-fix"
+note() { [ "${WINE_CWD_FIX_QUIET:-0}" = 1 ] || printf '%s: %s\n' "$me" "$*" >&2; }
+
+for tool in readlink sed tail tr stat; do
+    command -v "$tool" >/dev/null 2>&1 || { note "the '$tool' command is missing; install coreutils/sed (or busybox)."; exit 127; }
+done
+
+# Read one key from the config file without sourcing it (no code execution).
+# Windows line endings (CRLF) are accepted.
+config_get() {
+    file="${XDG_CONFIG_HOME:-$HOME/.config}/wine-cwd-fix/config"
+    [ -r "$file" ] || return 0
+    tr -d '\r' <"$file" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" | tail -n 1
+}
+
+# Expand a leading ~ the way a user would expect in the config file.
+expand_home() {
+    # shellcheck disable=SC2088 # matching a literal "~/" from the config file
+    case $1 in
+        "~") printf '%s\n' "$HOME" ;;
+        "~/"*) printf '%s/%s\n' "$HOME" "${1#"~/"}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# Make a path absolute against the folder we were started in. This has to
+# happen before the cd below, or a relative path would point somewhere else.
+anchor() {
+    p=$1
+    case $p in /*) printf '%s\n' "$p"; return 0 ;; esac
+    while :; do case $p in ./*) p=${p#./} ;; *) break ;; esac; done
+    printf '%s/%s\n' "$(pwd)" "$p"
+}
+
+# Same file (device and inode) also catches hard links and symlinks to us.
+file_id() { stat -L -c '%d:%i' -- "$1" 2>/dev/null || true; }
+self_id=$(file_id "$0")
+is_self() { [ -n "$self_id" ] && [ "$(file_id "$1")" = "$self_id" ]; }
+is_program() { [ -f "$1" ] && [ -x "$1" ]; }
+
+# Look a name up on PATH like the shell does, but return an absolute path,
+# accept only regular executable files and skip this loader (our file is
+# called `wine` too). `command -v -a` is not POSIX, hence the manual walk.
+path_find() {
+    old_ifs=$IFS
+    IFS=:
+    for d in $PATH; do
+        candidate=$(anchor "${d:-.}/$1")
+        if is_program "$candidate" && ! is_self "$candidate"; then
+            IFS=$old_ifs
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    IFS=$old_ifs
+    return 1
+}
+
+real_wine="${WINE_CWD_FIX_WINE:-$(config_get wine)}"
+real_wine=$(expand_home "$real_wine")
+case $real_wine in
+    "") real_wine=$(path_find wine || path_find wine64 || true)
+        if [ -z "$real_wine" ]; then
+            note "cannot find Wine. Install Wine, or set WINE_CWD_FIX_WINE to the wine program you use."
+            exit 127
+        fi ;;
+    */*) real_wine=$(anchor "$real_wine") ;;
+    *) real_wine=$(path_find "$real_wine" || printf '%s' "$real_wine") ;;
+esac
+if ! is_program "$real_wine"; then
+    note "'$real_wine' is not a program I can run (it must be an executable file). Check WINE_CWD_FIX_WINE or the 'wine' line in the config file."
+    exit 127
+fi
+if is_self "$real_wine"; then
+    note "WINE_CWD_FIX_WINE points at this wrapper itself; point it at the real wine instead."
+    exit 127
+fi
+
+prefix="${WINEPREFIX:-$HOME/.wine}"
+dir="${WINE_CWD_FIX_DIR:-$(config_get dir)}"
+dir=$(expand_home "${dir:-drive_c}")
+case $dir in
+    /*) ;;
+    *) dir="$prefix/$dir" ;;
+esac
+
+# Used by `with-wine-cwd-fix --check`, so the lookup logic lives in one place.
+if [ "${WINE_CWD_FIX_PRINT:-0}" = 1 ]; then
+    printf 'wine=%s\ndir=%s\n' "$real_wine" "$dir"
+    exit 0
+fi
+
+if [ -d "$dir" ]; then
+    cd -- "$dir"
+else
+    note "folder '$dir' does not exist, starting Wine from the current folder (fix not applied)."
+fi
+
+exec "$real_wine" "$@"

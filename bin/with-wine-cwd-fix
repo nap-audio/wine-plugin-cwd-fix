@@ -1,0 +1,139 @@
+#!/bin/sh
+# with-wine-cwd-fix: start a program (usually your DAW) so that the Windows
+# plugins it loads through yabridge run from the Wine prefix's drive_c.
+#
+# It only sets WINELOADER to our loader and then replaces itself with your
+# command; yabridge reads WINELOADER when it starts its plugin host.
+set -eu
+
+VERSION=0.1.0
+me="with-wine-cwd-fix"
+
+usage() {
+    cat <<EOF
+Usage: $me [options] <command> [arguments...]
+       $me --check
+
+Starts <command> so that Windows plugins loaded through yabridge get a normal
+C:\\ working folder instead of one Wine cannot name. Example:
+  $me bitwig-studio
+
+Options:
+  --wine PATH   real wine program to use (default: wine on PATH)
+  --dir DIR     folder to start Wine in; relative to the Wine prefix
+                (default: drive_c)
+  --check       show what would be used and whether Wine/yabridge are found
+  --version     print the version
+  -h, --help    this help
+Settings can also go in \${XDG_CONFIG_HOME:-~/.config}/wine-cwd-fix/config
+as 'wine=...' and 'dir=...' lines; options beat the file.
+EOF
+}
+
+die() { printf '%s: %s\n' "$me" "$*" >&2; exit 2; }
+
+tools_missing=""
+for tool in readlink dirname sed stat; do
+    command -v "$tool" >/dev/null 2>&1 || tools_missing="$tools_missing $tool"
+done
+if [ -n "$tools_missing" ]; then
+    for tool in $tools_missing; do
+        printf "%s: the '%s' command is missing; install coreutils/sed (or busybox).\n" "$me" "$tool" >&2
+    done
+    case ${1:-} in
+        --check) exit 1 ;;
+        -h|--help|--version|"") exit 1 ;;
+        -*) exit 2 ;;
+    esac
+    # Do not keep the DAW from opening: start it without the fix.
+    printf '%s: starting %s without the fix.\n' "$me" "$1" >&2
+    exec "$@"
+fi
+
+# Find the loader next to this script: <prefix>/bin/.. -> <prefix>/libexec.
+here=$(dirname -- "$(readlink -f -- "$0")")
+loader="$here/../libexec/wine-cwd-fix/wine"
+loader=$(readlink -f -- "$loader" 2>/dev/null || printf '%s' "$loader")
+
+check=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --wine) [ $# -ge 2 ] || die "--wine needs a path"; WINE_CWD_FIX_WINE=$2; export WINE_CWD_FIX_WINE; shift 2 ;;
+        --wine=*) WINE_CWD_FIX_WINE=${1#--wine=}; export WINE_CWD_FIX_WINE; shift ;;
+        --dir) [ $# -ge 2 ] || die "--dir needs a folder"; WINE_CWD_FIX_DIR=$2; export WINE_CWD_FIX_DIR; shift 2 ;;
+        --dir=*) WINE_CWD_FIX_DIR=${1#--dir=}; export WINE_CWD_FIX_DIR; shift ;;
+        --check) check=1; shift ;;
+        --version) printf '%s %s\n' "$me" "$VERSION"; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) die "unknown option '$1' (see --help)" ;;
+        *) break ;;
+    esac
+done
+
+if [ ! -x "$loader" ]; then
+    printf '%s: the loader %s is missing; reinstall with ./install.sh\n' "$me" "$loader" >&2
+    exit 1
+fi
+
+# Someone may already use their own wine build via WINELOADER; keep using it.
+if [ -n "${WINELOADER:-}" ] && [ -z "${WINE_CWD_FIX_WINE:-}" ] &&
+    [ "$(stat -L -c '%d:%i' -- "$WINELOADER" 2>/dev/null || true)" != "$(stat -L -c '%d:%i' -- "$loader")" ]; then
+    WINE_CWD_FIX_WINE=$WINELOADER
+    export WINE_CWD_FIX_WINE
+fi
+
+# Resolve Wine once, here, with the loader's own rules, and hand the absolute
+# path on: the DAW and Wine may change folder before the loader runs, so a
+# relative --wine or PATH entry must not be looked up again later.
+wine_ok=0
+why=""
+if found=$(WINE_CWD_FIX_PRINT=1 "$loader" 2>&1); then
+    WINE_CWD_FIX_WINE=$(printf '%s\n' "$found" | sed -n 's/^wine=//p')
+    export WINE_CWD_FIX_WINE
+    wine_ok=1
+else
+    why=$found
+fi
+
+if [ "$check" = 1 ]; then
+    status=0
+    if [ "$wine_ok" = 1 ]; then
+        dir=$(printf '%s\n' "$found" | sed -n 's/^dir=//p')
+        printf 'ok    Wine found: %s\n' "$WINE_CWD_FIX_WINE"
+        if [ -d "$dir" ]; then
+            printf 'ok    start folder exists: %s\n' "$dir"
+        else
+            printf 'note  start folder %s does not exist yet. yabridge sets WINEPREFIX per plugin,\n' "$dir"
+            printf '      so this is only a problem if your plugins live in this prefix.\n'
+        fi
+    else
+        printf 'FAIL  Wine not usable. Install Wine from your distribution, or pass --wine /path/to/wine.\n'
+        [ -z "$why" ] || printf '      %s\n' "$why"
+        status=1
+    fi
+    if command -v yabridgectl >/dev/null 2>&1 || command -v yabridge-host.exe >/dev/null 2>&1 ||
+        [ -e "${XDG_DATA_HOME:-$HOME/.local/share}/yabridge/yabridge-host.exe" ]; then
+        printf 'ok    yabridge found\n'
+    else
+        printf 'FAIL  yabridge not found. This fix only matters for plugins loaded through yabridge:\n'
+        printf '      https://github.com/robbert-vdh/yabridge\n'
+        status=1
+    fi
+    printf 'info  loader: %s\n' "$loader"
+    exit "$status"
+fi
+
+[ $# -gt 0 ] || { usage >&2; exit 2; }
+
+# Missing Wine is not a reason to keep the DAW from opening: warn and start it
+# untouched (setting WINELOADER to a loader that cannot find Wine would only
+# make every Windows plugin fail).
+if [ "$wine_ok" = 0 ]; then
+    printf '%s: Wine not found, starting %s without the fix. Run %s --check for details.\n' "$me" "$1" "$me" >&2
+    exec "$@"
+fi
+
+WINELOADER=$loader
+export WINELOADER
+exec "$@"

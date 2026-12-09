@@ -1,0 +1,4 @@
+# Files install.sh copies and uninstall.sh removes: <source in repo> <target below --prefix>
+bin/with-wine-cwd-fix bin/with-wine-cwd-fix
+bin/wine-cwd-fix-desktop bin/wine-cwd-fix-desktop
+libexec/wine-cwd-fix/wine libexec/wine-cwd-fix/wine

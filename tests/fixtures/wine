@@ -1,0 +1,8 @@
+#!/bin/sh
+# Fake wine for tests: reports where and how it was started, then exits with
+# FAKE_WINE_EXIT (default 0).
+printf 'fake-wine pwd=%s\n' "$(pwd -P)"
+printf 'fake-wine WINEPREFIX=%s\n' "${WINEPREFIX:-}"
+printf 'fake-wine PASSTHRU=%s\n' "${PASSTHRU:-}"
+for a in "$@"; do printf 'fake-wine arg=[%s]\n' "$a"; done
+exit "${FAKE_WINE_EXIT:-0}"

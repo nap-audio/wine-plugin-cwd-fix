@@ -1,0 +1,324 @@
+#!/bin/sh
+# wine-cwd-fix-desktop: make the menu entries of installed DAWs start through
+# with-wine-cwd-fix.
+#
+# It copies the DAW's system .desktop file into your user applications folder
+# under the same name (which hides the system one, per the freedesktop spec)
+# and puts with-wine-cwd-fix in front of every Exec= line of the main entry
+# and its actions. The system file is never touched.
+#
+# Ownership: every entry it writes is recorded (checksum, which installation
+# made it, path) in ${XDG_STATE_HOME:-~/.local/state}/wine-cwd-fix/desktop-entries.
+# It refreshes or removes an entry only if the record says this installation
+# made it and the file is unchanged since; symlinks, your own entries, entries
+# you edited and entries of another installation are left alone.
+set -eu
+
+me="wine-cwd-fix-desktop"
+marker="X-Wine-Cwd-Fix-Generated=true"
+default_names="bitwig reaper ardour mixbus"
+
+usage() {
+    cat <<EOF
+Usage: $me [options] [name...]
+
+Finds menu entries (.desktop files) of installed DAWs and creates user copies
+that start them with with-wine-cwd-fix. Without names it looks for:
+  $default_names
+Pass other names (matched case-insensitively against the file name) for other
+programs, e.g. '$me renoise qtractor'.
+
+Options:
+  --file PATH   use this exact .desktop file (can be repeated)
+  --list        only show what would be handled
+  --dry-run     show what would change, change nothing
+  --remove      delete the entries this installation created and you did
+                not edit since
+  --owner PATH  with --remove: act for the installation whose launcher is
+                PATH (used by uninstall.sh)
+  -h, --help    this help
+EOF
+}
+
+die() { printf '%s: %s\n' "$me" "$*" >&2; exit 2; }
+say() { printf '%s\n' "$*"; }
+
+for tool in awk sed grep cksum mktemp readlink tr basename dirname rm mv mkdir rmdir chmod cat; do
+    command -v "$tool" >/dev/null 2>&1 || { printf '%s: the %s command is missing; install coreutils, grep, sed and awk (or busybox)\n' "$me" "$tool" >&2; exit 1; }
+done
+
+here=$(dirname -- "$(readlink -f -- "$0")")
+launcher="$here/with-wine-cwd-fix"
+owner=$launcher
+target_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/wine-cwd-fix"
+registry="$state_dir/desktop-entries"
+
+mode=apply
+dry=0
+names=""
+files=""
+nl='
+'
+tab=$(printf '\t')
+while [ $# -gt 0 ]; do
+    case $1 in
+        --file) [ $# -ge 2 ] || die "--file needs a path"; files="${files}f $2$nl"; shift 2 ;;
+        --owner) [ $# -ge 2 ] || die "--owner needs a path"; owner=$2; shift 2 ;;
+        --list) mode=list; shift ;;
+        --dry-run) dry=1; shift ;;
+        --remove) mode=remove; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) die "unknown option '$1' (see --help)" ;;
+        *) names="$names $1"; shift ;;
+    esac
+done
+for n in "$@"; do names="$names $n"; done
+[ -n "$names" ] || [ -n "$files" ] || names=$default_names
+[ ! -e "$owner" ] || owner=$(readlink -f -- "$owner")
+id_of() { cksum <"$1" | awk '{ print $1 " " $2 }'; }
+# Registry: our header line, then one line per entry:
+# <crc> <size> TAB <owner launcher> TAB <entry path>.
+reg_magic="# wine-cwd-fix desktop entries: <crc> <size> TAB <launcher> TAB <entry>"
+refuse() { printf '%s: refusing to continue: %s. Nothing was changed.\n' "$me" "$*" >&2; exit 1; }
+# The registry decides what this tool may change, so anything unexpected at
+# its path stops every mode (also --dry-run and --remove) before any change.
+if { [ -e "$state_dir" ] || [ -L "$state_dir" ]; } && [ ! -d "$state_dir" ]; then
+    refuse "$state_dir is not a folder; move it away"
+elif [ -L "$registry" ]; then
+    refuse "$registry is a symlink; move it away"
+elif [ -e "$registry" ] && [ ! -f "$registry" ]; then
+    refuse "$registry is not a regular file; move it away"
+elif [ -e "$registry" ] && ! MAGIC=$reg_magic awk -F "$(printf '\t')" '
+        NR == 1 { if ($0 != ENVIRON["MAGIC"]) bad = 1; next }
+        NF != 3 || $1 !~ /^[0-9]+ [0-9]+$/ || $2 == "" || $3 == "" { bad = 1 }
+        END { exit (bad || NR == 0) }' "$registry" 2>/dev/null; then
+    refuse "$registry is not a wine-cwd-fix record of menu entries; move it away"
+fi
+
+reg_field() { # entry field(1=id, 2=owner)
+    [ -f "$registry" ] || return 0
+    DST=$1 F=$2 awk -F "$tab" 'NR > 1 && $3 == ENVIRON["DST"] { r = $(ENVIRON["F"]) } END { if (r != "") print r }' "$registry"
+}
+# Change one entry of the registry: entry [id owner]; without id the entry is
+# forgotten. Atomic (temp file + rename) and returns non-zero on any failure,
+# so callers can keep the menu entry and the registry consistent.
+reg_set() {
+    [ "$dry" = 0 ] || return 0
+    if [ -L "$registry" ] || { [ -e "$registry" ] && [ ! -f "$registry" ]; }; then return 1; fi
+    mkdir -p -- "$state_dir" || return 1
+    rtmp=$(mktemp "$registry.XXXXXX") || return 1
+    {
+        printf '%s\n' "$reg_magic"
+        [ ! -f "$registry" ] || DST=$1 awk -F "$tab" 'NR > 1 && $3 != ENVIRON["DST"]' "$registry"
+        [ $# -lt 3 ] || printf '%s\t%s\t%s\n' "$2" "$3" "$1"
+    } >"$rtmp" || { rm -f -- "$rtmp"; return 1; }
+    if [ "$(awk 'END { print NR }' "$rtmp")" -gt 1 ]; then
+        mv -f -- "$rtmp" "$registry" || { rm -f -- "$rtmp"; return 1; }
+    else
+        rm -f -- "$rtmp" "$registry" || return 1
+        rmdir -- "$state_dir" 2>/dev/null || true
+    fi
+}
+reg_failed() { printf '%s: could not update %s; stopping\n' "$me" "$registry" >&2; exit 1; }
+
+if [ "$mode" = remove ]; then
+    entries=""
+    [ ! -f "$registry" ] || entries=$(OWNER=$owner awk -F "$tab" 'NR > 1 && $2 == ENVIRON["OWNER"] { print $3 }' "$registry")
+    printf '%s\n' "$entries" | {
+        count=0
+        while IFS= read -r dst; do
+            [ -n "$dst" ] || continue
+            if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+                say "kept  $dst: no longer the file this tool wrote (symlink or folder)"
+                reg_set "$dst" || reg_failed
+            elif [ ! -e "$dst" ]; then
+                reg_set "$dst" || reg_failed
+            elif [ "$(id_of "$dst")" = "$(reg_field "$dst" 1)" ]; then
+                if [ "$dry" = 1 ]; then say "would remove $dst"; else rm -f -- "$dst"; say "removed $dst"; fi
+                reg_set "$dst" || reg_failed
+                count=$((count + 1))
+            else
+                if [ "$dry" = 1 ]; then say "would keep $dst: you edited it after it was generated"
+                else say "kept  $dst: you edited it after it was generated; delete it yourself if you don't need it"; fi
+                reg_set "$dst" || reg_failed
+            fi
+        done
+        say "$count entr$( [ "$count" = 1 ] && echo y || echo ies) removed."
+    }
+    exit 0
+fi
+
+[ -x "$launcher" ] || { printf '%s: %s is missing; reinstall with ./install.sh\n' "$me" "$launcher" >&2; exit 1; }
+case $launcher in
+    *[[:cntrl:]]*) die "the install path '$launcher' contains a control character (tab, newline); reinstall to a simpler path" ;;
+    # Spec-valid as %%, but GLib-based menus check the program path before
+    # decoding %%, so they would refuse to start the entry.
+    *%*) die "the install path '$launcher' contains '%', which menus cannot start reliably; reinstall to a path without %" ;;
+esac
+
+# Encode the launcher path as the first argument of Exec= (freedesktop
+# Desktop Entry spec, "The Exec key"): % becomes %% (not reached, see above,
+# kept for correctness); arguments with reserved characters are double-quoted
+# with \ " ` $ escaped; then, because Exec is a string value, every backslash
+# is escaped once more.
+exec_quote() {
+    p=$(printf '%s' "$1" | sed 's/%/%%/g')
+    if printf '%s' "$p" | grep -q "[[:space:]\"'\\\\><~|&;\$*?#()\`]"; then
+        p="\"$(printf '%s' "$p" | sed 's/[\\"`$]/\\&/g')\""
+    fi
+    printf '%s' "$p" | sed 's/\\/\\\\/g'
+}
+exec_prefix=$(exec_quote "$launcher")
+
+# What kind of entry is this? Prints one word. Only the [Desktop Entry] and
+# [Desktop Action ...] groups count; "Key = value" spacing is accepted.
+classify() {
+    MARKER=$marker awk '
+        /^\[/ { main = ($0 == "[Desktop Entry]"); act = ($0 ~ /^\[Desktop Action /); next }
+        !(main || act) { next }
+        main && $0 == ENVIRON["MARKER"] { gen = 1 }
+        main && /^Hidden[ \t]*=[ \t]*true[ \t]*$/ { hidden = 1 }
+        main && /^DBusActivatable[ \t]*=[ \t]*true[ \t]*$/ { dbus = 1 }
+        main && /^X-(Flatpak|SnapInstanceName)[ \t]*=/ { sandbox = 1 }
+        /^Exec[ \t]*=/ {
+            v = $0; sub(/^Exec[ \t]*=[ \t]*/, "", v)
+            if (main && v != "") hasexec = 1
+            # The program is the first word after an optional "env VAR=x -opt".
+            n = split(v, w, /[ \t]+/)
+            for (i = 1; i <= n; i++) { t = w[i]; gsub(/"/, "", t)
+                if (t == "env" || t ~ /=/ || t ~ /^-/) continue
+                b = t; sub(/.*\//, "", b)
+                if (b == "flatpak" || b == "snap" || t ~ /^\/snap\// || t ~ /\/flatpak\/exports\/bin\//) sandbox = 1
+                break }
+        }
+        END {
+            if (gen) print "generated"; else if (hidden) print "hidden"; else if (sandbox) print "sandbox"
+            else if (dbus) print "dbus"; else if (!hasexec) print "noexec"; else print "ok"
+        }' "$1"
+}
+
+# Collect candidate .desktop files from the system data folders.
+candidates=""
+old_ifs=$IFS
+IFS=:
+for d in ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+    case $d in
+        # Sandboxed apps cannot see a launcher in your home folder.
+        */flatpak/*|*/snapd/*) continue ;;
+    esac
+    [ -d "$d/applications" ] || continue
+    for f in "$d"/applications/*.desktop; do
+        [ -f "$f" ] || continue
+        base=$(basename -- "$f" | tr '[:upper:]' '[:lower:]')
+        IFS=' '
+        for n in $names; do
+            n=$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]')
+            case $base in *"$n"*) candidates="${candidates}a $f$nl"; break ;; esac
+        done
+        IFS=:
+    done
+done
+IFS=$old_ifs
+candidates="$candidates$files"
+
+if [ -z "$candidates" ]; then
+    say "No matching menu entries found (looked for:$names)."
+    say "Start your DAW with 'with-wine-cwd-fix <command>' instead, or pass --file /path/to/app.desktop."
+    exit 0
+fi
+
+printf '%s' "$candidates" | {
+made=0
+failed=0
+seen=" "
+# A file named with --file that cannot be handled makes the exit status 1.
+skip() { say "skip  $name: $*"; [ "$how" = a ] || failed=1; }
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    how=${line%% *}
+    src=${line#? }
+    name=$(basename -- "$src")
+    [ -f "$src" ] || { skip "file not found ($src)"; continue; }
+    case $src in *[[:cntrl:]]*) skip "file name contains control characters"; continue ;; esac
+    # The first folder in XDG_DATA_DIRS wins, like in a menu.
+    case $seen in *" $name "*) continue ;; esac
+    seen="$seen$name "
+    case $(classify "$src") in
+        generated) continue ;;
+        hidden) skip "hidden entry"; continue ;;
+        sandbox) skip "Flatpak or Snap app; the sandbox cannot see the fix in your home folder"; continue ;;
+        dbus) skip "starts through D-Bus (DBusActivatable=true), which does not use its Exec= line; start it with 'with-wine-cwd-fix <command>' instead"; continue ;;
+        noexec) skip "no Exec= line in [Desktop Entry] (D-Bus-only or not an application); nothing to route through the fix"; continue ;;
+    esac
+    dst="$target_dir/$name"
+    if [ "$mode" = list ]; then
+        say "found $src -> $dst"
+        continue
+    fi
+    if [ -L "$dst" ]; then
+        skip "$dst is a symlink; not touching it"; continue
+    elif [ -e "$dst" ] && [ ! -f "$dst" ]; then
+        skip "$dst is not a regular file; not touching it"; continue
+    elif [ -e "$dst" ]; then
+        rec_id=$(reg_field "$dst" 1)
+        rec_owner=$(reg_field "$dst" 2)
+        if [ -z "$rec_id" ]; then
+            skip "you already have your own $dst; add 'with-wine-cwd-fix' to its Exec= line by hand"; continue
+        elif [ "$rec_owner" != "$launcher" ]; then
+            skip "$dst was made by another installation ($rec_owner); run that one's $me, or its --remove first"; continue
+        elif [ "$(id_of "$dst")" != "$rec_id" ]; then
+            skip "you edited $dst after it was generated; leaving it alone (delete it and run $me again to regenerate)"; continue
+        fi
+    fi
+    tmp=$(mktemp)
+    PRE=$exec_prefix MARKER=$marker SRC=$src awk '
+        /^\[/ {
+            main = ($0 == "[Desktop Entry]"); act = ($0 ~ /^\[Desktop Action /)
+            print
+            if (main && !done) {
+                print "# Generated by wine-cwd-fix-desktop from " ENVIRON["SRC"] "; undo: wine-cwd-fix-desktop --remove"
+                print ENVIRON["MARKER"]; done = 1
+            }
+            next
+        }
+        (main || act) && /^Exec[ \t]*=/ {
+            v = $0; sub(/^Exec[ \t]*=[ \t]*/, "", v)
+            print "Exec=" ENVIRON["PRE"] " " v; next
+        }
+        { print }' "$src" >"$tmp"
+    if [ -f "$dst" ] && [ "$(id_of "$tmp")" = "$(id_of "$dst")" ]; then
+        say "ok    $dst (unchanged)"
+        rm -f -- "$tmp"
+        reg_set "$dst" "$(id_of "$dst")" "$launcher" || reg_failed
+        continue
+    fi
+    if [ "$dry" = 1 ]; then
+        say "would write $dst from $src"
+        rm -f -- "$tmp"
+    else
+        mkdir -p -- "$target_dir"
+        out=$(mktemp "$target_dir/.wine-cwd-fix.XXXXXX")
+        cat -- "$tmp" >"$out"
+        rm -f -- "$tmp"
+        chmod 644 "$out"
+        # Record first, then put the entry in place: an entry is never in the
+        # menu without a record, and a failed rename restores the old record.
+        prev_id=$(reg_field "$dst" 1); prev_owner=$(reg_field "$dst" 2)
+        reg_set "$dst" "$(id_of "$out")" "$launcher" || { rm -f -- "$out"; reg_failed; }
+        if ! mv -f -- "$out" "$dst"; then
+            rm -f -- "$out"
+            if [ -n "$prev_id" ]; then reg_set "$dst" "$prev_id" "$prev_owner" || true; else reg_set "$dst" || true; fi
+            printf '%s: could not write %s; nothing changed for it\n' "$me" "$dst" >&2
+            exit 1
+        fi
+        say "wrote $dst"
+    fi
+    made=$((made + 1))
+done
+# No update-desktop-database call: menus pick up new files on their own, and
+# that tool would leave a mimeinfo.cache behind that uninstall cannot own.
+[ "$made" = 0 ] || [ "$dry" = 1 ] || say "Done. Your menu shows the change after a moment (or after logging in again)."
+exit "$failed"
+}
